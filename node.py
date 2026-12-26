@@ -10,6 +10,7 @@ NODE_ID = os.environ["NODE_ID"]
 PEERS = os.environ["PEERS"].split(",")
 
 lamport = 0
+vector_clock = {}
 messages = []
 received_ids = set()
 lock = threading.Lock()
@@ -73,11 +74,13 @@ class Handler(BaseHTTPRequestHandler):
 
             with lock:
                 lamport += 1
+                vector_clock[NODE_ID] = vector_clock.get(NODE_ID, 0) + 1
 
                 message = {
                     "text": data["text"],
                     "from": NODE_ID,
-                    "lamport": lamport
+                    "lamport": lamport,
+                    "vc": dict(vector_clock)
                 }
 
                 message_id = f"{NODE_ID}:{lamport}"
@@ -105,6 +108,13 @@ class Handler(BaseHTTPRequestHandler):
                     lamport = max(
                         lamport, message["lamport"]
                     ) + 1
+
+                    for node, counter in message["vc"].items():
+                        vector_clock[node] = max(
+                            vector_clock.get(node, 0), counter
+                        )
+
+                    vector_clock[NODE_ID] = vector_clock.get(NODE_ID, 0) + 1
 
                     messages.append(message)
                     received_ids.add(packet["id"])
