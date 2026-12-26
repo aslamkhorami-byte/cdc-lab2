@@ -3,6 +3,7 @@ import os
 import time
 import threading
 import queue
+import uuid
 import urllib.request
 from urllib.parse import unquote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +19,10 @@ delivered_counts = {}
 pending_messages = {}
 kv_store = {}
 kv_counters = {}
+balance = 1000
+snapshots = {}
+transfer_ids = set()
+peer_map = {peer.split(":")[0]: peer for peer in PEERS}
 lock = threading.Lock()
 
 outboxes = {peer: queue.Queue() for peer in PEERS}
@@ -44,6 +49,21 @@ def send_worker(peer):
             time.sleep(0.2)
 
         outboxes[peer].task_done()
+
+
+def start_snapshot(snapshot_id):
+    snapshots[snapshot_id] = {
+        "balance": balance,
+        "closed": set(),
+        "in_flight": {node: [] for node in peer_map}
+    }
+
+    for peer in PEERS:
+        outboxes[peer].put({
+            "endpoint": "marker",
+            "id": snapshot_id,
+            "from": NODE_ID
+        })
 
 
 def clock_before(a, b):
@@ -135,6 +155,35 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length) or "{}")
 
     def do_GET(self):
+        if self.path == "/balance":
+            with lock:
+                result = balance
+
+            return self.reply(200, {"balance": result})
+
+        if self.path.startswith("/snapshot/"):
+            snapshot_id = self.path.split("/", 2)[2]
+
+            with lock:
+                snapshot = snapshots.get(snapshot_id)
+
+                if snapshot is None:
+                    result = None
+                else:
+                    result = {
+                        "done": len(snapshot["closed"]) == len(PEERS),
+                        "balance": snapshot["balance"],
+                        "in_flight": {
+                            node: list(amounts)
+                            for node, amounts in snapshot["in_flight"].items()
+                        }
+                    }
+
+            if result is None:
+                return self.reply(404, {"error": "unknown snapshot"})
+
+            return self.reply(200, result)
+
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
 
@@ -154,7 +203,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
-        global lamport
+        global lamport, balance
 
         if self.path == "/say":
             data = self.body()
@@ -186,6 +235,63 @@ class Handler(BaseHTTPRequestHandler):
                     outboxes[peer].put(packet)
 
                 deliver_pending()
+
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/transfer":
+            data = self.body()
+            target = data["to"]
+            amount = data["amount"]
+
+            if target not in peer_map or amount <= 0:
+                return self.reply(400, {"error": "invalid transfer"})
+
+            with lock:
+                balance -= amount
+
+                outboxes[peer_map[target]].put({
+                    "endpoint": "receive_transfer",
+                    "id": uuid.uuid4().hex,
+                    "from": NODE_ID,
+                    "amount": amount
+                })
+
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/receive_transfer":
+            packet = self.body()
+
+            with lock:
+                if packet["id"] not in transfer_ids:
+                    transfer_ids.add(packet["id"])
+                    sender = packet["from"]
+                    amount = packet["amount"]
+
+                    for snapshot in snapshots.values():
+                        if sender not in snapshot["closed"]:
+                            snapshot["in_flight"][sender].append(amount)
+
+                    balance += amount
+
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/snapshot":
+            snapshot_id = uuid.uuid4().hex
+
+            with lock:
+                start_snapshot(snapshot_id)
+
+            return self.reply(200, {"id": snapshot_id})
+
+        if self.path == "/marker":
+            packet = self.body()
+            snapshot_id = packet["id"]
+
+            with lock:
+                if snapshot_id not in snapshots:
+                    start_snapshot(snapshot_id)
+
+                snapshots[snapshot_id]["closed"].add(packet["from"])
 
             return self.reply(200, {"ok": True})
 
