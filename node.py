@@ -13,6 +13,8 @@ lamport = 0
 vector_clock = {}
 messages = []
 received_ids = set()
+delivered_counts = {}
+pending_messages = {}
 lock = threading.Lock()
 
 outboxes = {peer: queue.Queue() for peer in PEERS}
@@ -39,6 +41,46 @@ def send_worker(peer):
             time.sleep(0.2)
 
         outboxes[peer].task_done()
+
+
+def deliver_pending():
+    global lamport
+
+    while True:
+        progress = False
+
+        for message_id, packet in list(pending_messages.items()):
+            message = packet["message"]
+            seen = message["seen"]
+
+            ready = all(
+                delivered_counts.get(node, 0) >= count
+                for node, count in seen.items()
+            )
+
+            if not ready:
+                continue
+
+            lamport = max(lamport, message["lamport"]) + 1
+
+            for node, counter in message["vc"].items():
+                vector_clock[node] = max(
+                    vector_clock.get(node, 0), counter
+                )
+
+            vector_clock[NODE_ID] = vector_clock.get(NODE_ID, 0) + 1
+
+            messages.append(message)
+            received_ids.add(message_id)
+
+            sender = message["from"]
+            delivered_counts[sender] = delivered_counts.get(sender, 0) + 1
+
+            del pending_messages[message_id]
+            progress = True
+
+        if not progress:
+            break
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -80,13 +122,15 @@ class Handler(BaseHTTPRequestHandler):
                     "text": data["text"],
                     "from": NODE_ID,
                     "lamport": lamport,
-                    "vc": dict(vector_clock)
+                    "vc": dict(vector_clock),
+                    "seen": dict(delivered_counts)
                 }
 
                 message_id = f"{NODE_ID}:{lamport}"
 
                 messages.append(message)
                 received_ids.add(message_id)
+                delivered_counts[NODE_ID] = delivered_counts.get(NODE_ID, 0) + 1
 
                 packet = {
                     "id": message_id,
@@ -96,28 +140,19 @@ class Handler(BaseHTTPRequestHandler):
                 for peer in PEERS:
                     outboxes[peer].put(packet)
 
+                deliver_pending()
+
             return self.reply(200, {"ok": True})
 
         if self.path == "/receive":
             packet = self.body()
 
             with lock:
-                if packet["id"] not in received_ids:
-                    message = packet["message"]
+                message_id = packet["id"]
 
-                    lamport = max(
-                        lamport, message["lamport"]
-                    ) + 1
-
-                    for node, counter in message["vc"].items():
-                        vector_clock[node] = max(
-                            vector_clock.get(node, 0), counter
-                        )
-
-                    vector_clock[NODE_ID] = vector_clock.get(NODE_ID, 0) + 1
-
-                    messages.append(message)
-                    received_ids.add(packet["id"])
+                if message_id not in received_ids:
+                    pending_messages[message_id] = packet
+                    deliver_pending()
 
             return self.reply(200, {"ok": True})
 
